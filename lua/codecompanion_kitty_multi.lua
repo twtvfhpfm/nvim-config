@@ -176,6 +176,146 @@ function M.prompt_and_create(opts)
   end)
 end
 
+---Load the CLI provider module that an agent uses (honours providers.*.path)
+---@param agent_id? string
+---@return table|nil provider, string|nil error
+function M.load_provider(agent_id)
+  local config = require("codecompanion.config")
+  local cli_cfg = config.interactions.cli or {}
+  local agents = cli_cfg.agents or {}
+  local agent = agents[agent_id or cli_cfg.agent]
+  local provider_name = (agent and agent.provider) or "terminal"
+  local provider_cfg = (cli_cfg.providers or {})[provider_name]
+  if not provider_cfg or not provider_cfg.path then
+    return nil, "provider not configured: " .. provider_name
+  end
+
+  local ok, mod = pcall(require, "codecompanion." .. provider_cfg.path)
+  if not ok then
+    ok, mod = pcall(require, provider_cfg.path)
+  end
+  if not ok then
+    local chunk, err = loadfile(vim.fs.normalize(provider_cfg.path))
+    if not chunk then
+      return nil, err
+    end
+    local ran, res = pcall(chunk)
+    if not ran then
+      return nil, res
+    end
+    mod = res
+  end
+  return mod
+end
+
+---Build a picker label for a bindable Kitty window
+---@param win CodeCompanion.CLI.Kitty.Window
+---@return string
+local function window_label(win)
+  local function shorten(text, max)
+    text = vim.trim(text or "")
+    text = text:gsub("%s+", " ")
+    if #text > max then
+      text = "…" .. text:sub(-(max - 1))
+    end
+    return text
+  end
+
+  -- `/home/xu/.local/bin/claude --resume` -> `claude --resume`
+  local parts = vim.split(vim.trim(win.cmd or ""), "%s+", { trimempty = true })
+  local base = parts[1] and vim.fs.basename(parts[1]) or ""
+  table.remove(parts, 1)
+  local cmd = base
+  if #parts > 0 then
+    cmd = string.format("%s %s", base, table.concat(parts, " "))
+  end
+
+  local title = shorten(win.title, 36)
+  local detail
+  if title == "" then
+    detail = shorten(cmd, 44)
+  elseif cmd == "" or cmd == title then
+    detail = title
+  else
+    detail = string.format("%s · %s", title, shorten(cmd, 32))
+  end
+
+  return string.format("id:%d  %s", win.id, detail ~= "" and detail or "(no title)")
+end
+
+---Bind a CLI session to an existing Kitty window in the current tab
+---@param opts? { agent?: string, window_id?: number, name?: string, on_done?: fun(inst: CodeCompanion.CLI|nil) }
+function M.attach_window(opts)
+  opts = opts or {}
+  local agent_id = opts.agent or require("codecompanion.config").interactions.cli.agent
+
+  local function bind(wid)
+    for _, inst in ipairs(M.live()) do
+      if inst.provider and inst.provider.window_id == wid then
+        M.focus(inst)
+        vim.notify("Already bound to Kitty window id:" .. tostring(wid), vim.log.levels.INFO)
+        return opts.on_done and opts.on_done(inst)
+      end
+    end
+
+    local cli_mod = require("codecompanion.interactions.cli")
+    -- Read by the kitty provider in Kitty.new(); it adopts the window instead of launching
+    vim.g.codecompanion_kitty_pending_window = wid
+    local inst = cli_mod.create({ agent = agent_id })
+    vim.g.codecompanion_kitty_pending_window = nil
+
+    if not inst then
+      vim.notify("Failed to bind Kitty window id:" .. tostring(wid), vim.log.levels.ERROR)
+      return opts.on_done and opts.on_done(nil)
+    end
+
+    vim.g.codecompanion_active_cli_bufnr = inst.bufnr
+    if opts.name and opts.name ~= "" then
+      M.set_user_name(inst, opts.name)
+    end
+    vim.notify("Bound to Kitty window id:" .. tostring(wid), vim.log.levels.INFO)
+    if opts.on_done then
+      opts.on_done(inst)
+    end
+  end
+
+  if opts.window_id then
+    return bind(tonumber(opts.window_id) or opts.window_id)
+  end
+
+  local provider, err = M.load_provider(agent_id)
+  if not provider or type(provider.list_windows) ~= "function" then
+    vim.notify("Provider does not support window binding: " .. (err or ""), vim.log.levels.ERROR)
+    return
+  end
+
+  local windows, list_err = provider.list_windows({ exclude_self = true })
+  if list_err then
+    vim.notify(list_err, vim.log.levels.ERROR)
+    return
+  end
+  if #windows == 0 then
+    vim.notify("No other Kitty window in this tab to bind to", vim.log.levels.WARN)
+    return
+  end
+
+  local labels = {}
+  for i, win in ipairs(windows) do
+    labels[i] = window_label(win)
+  end
+
+  vim.ui.select(labels, { prompt = "Bind to Kitty window" }, function(choice)
+    if not choice then
+      return
+    end
+    for i, label in ipairs(labels) do
+      if label == choice then
+        return bind(windows[i].id)
+      end
+    end
+  end)
+end
+
 ---Agent to send to: active (from <leader>as) if still running, else nil
 ---@param agent_name? string
 ---@return CodeCompanion.CLI|nil
