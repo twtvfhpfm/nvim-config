@@ -1,6 +1,6 @@
 return {
   "olimorris/codecompanion.nvim",
-  version = "^19.13.0",
+  version = "^v19.13.0",
   enabled = true,
   opts = {
     extensions = {
@@ -91,6 +91,12 @@ return {
               description = "OpenCode CLI (Kitty)",
               provider = "kitty",
             },
+            dst_agent = {
+              cmd = "/usr/bin/dst",
+              args = {},
+              description = "DSH TUI (Kitty)",
+              provider = "kitty",
+            },
           },
         },
         chat = {adapter = "cursor_cli", input_ui = "float"},
@@ -168,7 +174,21 @@ return {
 
     local shared_input = require("codecompanion.interactions.shared.input")
 
-    local function open_ap_prompt(initial_content, ctx_opts)
+    ---Copy text to the system clipboard, falling back to OSC 52 (works in Kitty)
+    ---@param text string
+    local function copy_to_clipboard(text)
+      if vim.fn.has("clipboard") == 1 then
+        if pcall(vim.fn.setreg, "+", text) then
+          return
+        end
+      end
+      io.stdout:write("\27]52;c;" .. vim.base64.encode(text) .. "\7")
+      io.stdout:flush()
+    end
+
+    ---@param target? "kitty"|"clipboard"
+    local function open_ap_prompt(initial_content, ctx_opts, target)
+      target = target or "kitty"
       ctx_opts = ctx_opts or {}
       if shared_input.is_visible() then
         return shared_input.hide()
@@ -178,9 +198,18 @@ return {
       local code_bufnr = api.nvim_get_current_buf()
 
       shared_input.open({
-        title = " CodeCompanion CLI ",
+        title = target == "clipboard" and " Copy to Clipboard " or " CodeCompanion CLI ",
         initial_content = initial_content,
         on_submit = function(text, _submit_opts)
+          if target == "clipboard" then
+            local context_utils = require("codecompanion.utils.context")
+            local context = context_utils.get(code_bufnr, ctx_opts.args)
+            local resolved = require("codecompanion.interactions.cli").resolve_editor_context(text, context)
+            copy_to_clipboard(resolved)
+            vim.notify("Copied to clipboard", vim.log.levels.INFO)
+            return
+          end
+
           vim.g.cc_ap_restore_normal = true
           local context_utils = require("codecompanion.utils.context")
           local ctx_args = vim.tbl_deep_extend("force", ctx_opts.args or {}, { user_prompt = text })
@@ -219,7 +248,7 @@ return {
       extra = extra or {}
 
       if extra.prompt then
-        return open_ap_prompt(type(prompt) == "string" and prompt or nil, extra)
+        return open_ap_prompt(type(prompt) == "string" and prompt or nil, extra, "kitty")
       end
 
       multi.pick({ force_new = extra.force_new, focus_kitty = false }, function(inst)
@@ -304,6 +333,17 @@ return {
     end
 
     vim.keymap.set({ "n", "v" }, "<LocalLeader>ap", ap_keymap, { desc = "Prompt the CLI agent" })
+
+    local function ac_keymap()
+      local mode = vim.fn.mode()
+      local extra = {}
+      if mode == "v" or mode == "V" or mode == "\22" then
+        extra.args = { range = 1 }
+      end
+      open_ap_prompt(nil, extra, "clipboard")
+    end
+
+    vim.keymap.set({ "n", "v" }, "<leader>ac", ac_keymap, { desc = "Copy prompt with selection to clipboard" })
 
     local function aa_keymap()
       local mode = vim.fn.mode()
@@ -423,5 +463,9 @@ return {
     vim.keymap.set("n", "<leader>an", function()
       multi.select_agent_and_create()
     end, { desc = "New Kitty CLI agent" })
+
+    vim.keymap.set("n", "<leader>ab", function()
+      multi.attach_window()
+    end, { desc = "Bind a Kitty CLI agent to an existing window" })
   end
 }
