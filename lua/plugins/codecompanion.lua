@@ -207,6 +207,8 @@ return {
             local resolved = require("codecompanion.interactions.cli").resolve_editor_context(text, context)
             copy_to_clipboard(resolved)
             vim.notify("Copied to clipboard", vim.log.levels.INFO)
+            -- Input closes while in insert; put the source window back into Normal
+            vim.defer_fn(ensure_normal_mode, 80)
             return
           end
 

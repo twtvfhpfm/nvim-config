@@ -251,8 +251,9 @@ end
 ---Run `kitty @ …` (PTY + full env; needed when vim.system has no TTY)
 ---@param args string[]
 ---@param stdin? string
+---@param timeout_ms? number jobwait 上限（默认 10000；看门狗探测用更短的值）
 ---@return vim.SystemObj|table
-local function kitty_cmd(args, stdin)
+local function kitty_cmd(args, stdin, timeout_ms)
   local bin = resolve_kitty_bin()
   local cmd = vim.list_extend({ bin, "@" }, rc_prefix())
   vim.list_extend(cmd, args)
@@ -280,7 +281,7 @@ local function kitty_cmd(args, stdin)
     return { code = 1, stdout = "", stderr = "jobstart failed for kitty @" }
   end
 
-  local rv = vim.fn.jobwait({ jid }, 10000)
+  local rv = vim.fn.jobwait({ jid }, timeout_ms or 10000)
   local code = type(rv[1]) == "number" and rv[1] or 1
   return {
     code = code,
@@ -309,9 +310,10 @@ end
 
 ---@param args string[]
 ---@param stdin? string
+---@param timeout_ms? number
 ---@return vim.SystemObj|table
-function Kitty:_kitty(args, stdin)
-  return kitty_cmd(args, stdin)
+function Kitty:_kitty(args, stdin, timeout_ms)
+  return kitty_cmd(args, stdin, timeout_ms)
 end
 
 ---@param args string[]
@@ -405,16 +407,36 @@ function Kitty:_set_status(bufnr, lines)
   api.nvim_set_option_value("modifiable", false, { buf = bufnr })
 end
 
+-- 返回三态，不能把「查不到」和「查失败」混成一个 false：
+--   true  = 窗口确实在
+--   false = 窗口确实不在了（kitty 明确回 "No matching windows"）
+--   nil   = 探测本身失败（jobwait 超时 -3、socket 抖动、JSON 解析失败），**未知**
+-- 早期实现把 nil 当 false，一次偶发失败就会让看门狗永久判死，
+-- 但拆除路径又因为 running/window_id 已被清空而不会关窗口 —— 表现出来就是
+-- 「kitty 窗口还在，<leader>as 却说没有运行中的 agent」。
+local PROBE_TIMEOUT_MS = 3000
 ---@param wid number
----@return boolean
+---@return boolean|nil
 function Kitty:_window_exists_id(wid)
-  local result = self:_kitty({ "ls", "--match", "id:" .. tostring(wid) })
+  local result = self:_kitty({ "ls", "--match", "id:" .. tostring(wid) }, nil, PROBE_TIMEOUT_MS)
   if result.code ~= 0 then
-    return false
+    local err = string.format("%s%s", result.stderr or "", result.stdout or "")
+    -- 只有这句才是"确实没有这个窗口"；其它一律当探测失败，交给调用方保持现状
+    if err:find("No matching windows") then
+      return false
+    end
+    log:warn(
+      "kitty @ ls --match id:%s failed (code=%s): %s",
+      tostring(wid),
+      tostring(result.code),
+      err:gsub("%s+", " "):sub(1, 200)
+    )
+    return nil
   end
   local data = decode_json(result.stdout)
   if not data then
-    return false
+    log:warn("kitty @ ls --match id:%s returned unparsable output", tostring(wid))
+    return nil
   end
   for _, os_win in ipairs(data) do
     for _, tab in ipairs(os_win.tabs or {}) do
@@ -428,7 +450,8 @@ function Kitty:_window_exists_id(wid)
   return false
 end
 
----@return boolean
+---窗口是否存在；nil = 本次探测失败（未知），不代表窗口没了
+---@return boolean|nil
 function Kitty:_window_exists()
   if not self.window_id then
     return false
@@ -642,9 +665,18 @@ function Kitty:note_prompt(text)
 end
 
 ---Poll until the Kitty agent window is closed, then notify Neovim to tear down CLI state
+---
+--- 判死条件收紧为「连续 WATCH_MISS_MAX 次明确不存在」：
+---   · true  → 清零计数
+---   · nil   → 探测失败（超时/抖动），保持存活，不计入缺失次数
+---   · false → 累加缺失次数，达到阈值才拆会话（并打日志，别再无迹可查）
+---@private
+local WATCH_MISS_MAX = 3
+
 ---@private
 function Kitty:_start_watchdog()
   self:_close_timer("watch_timer")
+  local misses = 0
   self.watch_timer = vim.uv.new_timer()
   self.watch_timer:start(
     1000,
@@ -653,11 +685,47 @@ function Kitty:_start_watchdog()
       if not self.running then
         return self:_close_timer("watch_timer")
       end
-      if self:_window_exists() then
+
+      local exists = self:_window_exists()
+      if true == exists then
+        misses = 0
+        return
+      elseif nil == exists then
+        -- 探测没有结论：不动状态，等下一轮
         return
       end
+
+      misses = misses + 1
+      self.watch_misses = misses
+      log:warn(
+        "Kitty window id:%s not found (%d/%d)",
+        tostring(self.window_id),
+        misses,
+        WATCH_MISS_MAX
+      )
+      if misses < WATCH_MISS_MAX then
+        return
+      end
+
+      log:info(
+        "Kitty window id:%s is gone, detaching CodeCompanion CLI (buffer %d)",
+        tostring(self.window_id),
+        self.bufnr
+      )
+      -- 以前这里完全静默：用户只看到「<leader>as 说没有 agent」而 kitty 窗口还在。
+      -- 现在至少说清楚是哪个窗口没了；若是误判，<leader>ab 可以重新绑上。
+      vim.notify(
+        string.format(
+          "Kitty window id:%s closed, CodeCompanion CLI detached"
+            .. " (rebind with <leader>ab if the window is still open)",
+          tostring(self.window_id)
+        ),
+        vim.log.levels.WARN
+      )
       self.running = false
       self.ready = false
+      self.watch_misses = 0
+      local gone_wid = self.window_id
       self.window_id = nil
       self:_close_timers()
       if _G.codecompanion_kitty_providers then
@@ -665,7 +733,7 @@ function Kitty:_start_watchdog()
       end
       vim.api.nvim_exec_autocmds("User", {
         pattern = "CodeCompanionKittyAgentExited",
-        data = { bufnr = self.bufnr },
+        data = { bufnr = self.bufnr, window_id = gone_wid },
       })
       self:_close_timer("watch_timer")
     end)
@@ -886,7 +954,10 @@ function Kitty:is_running()
   if not self.running then
     return false
   end
-  if not self:_window_exists() then
+  local exists = self:_window_exists()
+  -- nil = 探测失败（未知）：保持存活，交给看门狗用「连续 N 次」判死。
+  -- 早期这里把 nil 当 false 直接写 running=false，一次超时就把会话判死。
+  if false == exists then
     self.running = false
     return false
   end
@@ -939,7 +1010,12 @@ function Kitty:_consume()
     local item = self.queue:pop()
     if item.text and item.text ~= "" then
       local payload = item.text:gsub("\r\n", "\n")
-      self:_target({ "send-text", "--stdin" }, payload)
+      -- Wrap in bracketed paste when the target has DECSET 2004 on: a raw
+      -- multi-line chunk is treated as a piped "complete line" by some TUIs
+      -- (dsh-tui submits it outright), while a bracketed paste is inserted as
+      -- draft text and never auto-submits. `auto` stays inert for hosts that
+      -- did not enable the mode.
+      self:_target({ "send-text", "--bracketed-paste=auto", "--stdin" }, payload)
     end
     if item.submit then
       self:_target({ "send-key", "enter" })
